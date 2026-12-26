@@ -16,6 +16,13 @@ type OpenRouterFailureReason =
     | "AUTH_ERROR"
     | "UNKNOWN_ERROR";
 
+interface OpenRouterPreviousError {
+    code?: number;
+    message?: string;
+    provider_name?: string | null;
+    raw?: string;
+}
+
 interface OpenRouterErrorEnvelope {
     code?: number;
     message?: string;
@@ -23,6 +30,7 @@ interface OpenRouterErrorEnvelope {
         headers?: Record<string, string | undefined>;
         limit_source?: string | null;
         provider_name?: string | null;
+        previous_errors?: OpenRouterPreviousError[];
     } | null;
 }
 
@@ -150,6 +158,51 @@ function diagnoseOpenRouterError(error: unknown): DiagnosedOpenRouterError {
         return { reason: "MINUTE_RATE_LIMITED", resetAtMs, provider, rawMessage: message };
     }
 
+    // Meta-routers like openrouter/free return the LAST provider's error (e.g. 404/502/503)
+    // and bury actual key rate-limit failures inside metadata.previous_errors.
+    if (Array.isArray(metadata.previous_errors) && metadata.previous_errors.length > 0) {
+        const hasDailyLimit = metadata.previous_errors.some(prev => {
+            const msg = `${prev.message ?? ""} ${prev.raw ?? ""}`.toLowerCase();
+            return (
+                prev.code === 429 &&
+                (msg.includes("free-models-per-day") ||
+                    msg.includes("per-day") ||
+                    msg.includes("per day") ||
+                    msg.includes("daily"))
+            );
+        });
+        if (hasDailyLimit) {
+            return {
+                reason: "DAILY_FREE_QUOTA_EXHAUSTED",
+                resetAtMs,
+                provider,
+                rawMessage: message,
+            };
+        }
+
+        const hasMinuteLimit = metadata.previous_errors.some(prev => {
+            const msg = `${prev.message ?? ""} ${prev.raw ?? ""}`.toLowerCase();
+            return prev.code === 429 && msg.includes("free-models-per-min");
+        });
+        if (hasMinuteLimit) {
+            return {
+                reason: "MINUTE_RATE_LIMITED",
+                resetAtMs,
+                provider,
+                rawMessage: message,
+            };
+        }
+
+        if (provider || text.includes("provider returned error")) {
+            return {
+                reason: "UPSTREAM_PROVIDER_RATE_LIMITED",
+                resetAtMs,
+                provider,
+                rawMessage: message,
+            };
+        }
+    }
+
     if (
         code === 401 ||
         (code === 403 &&
@@ -221,7 +274,7 @@ const toOpenRouter = (messages: Message[]): OpenRouterMessageParam[] => {
             
             return {
                 role: 'assistant',
-                content: text || null,
+                content: text,
                 toolCalls: calls.length > 0 ? (
                     calls.map((c) => {
                         return {
