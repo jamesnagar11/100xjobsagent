@@ -1,6 +1,6 @@
 import * as readline from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
-import type { Message } from './types';
+import type { Message } from './types/llm';
 import { runAgent, type AgentEvent } from './agent/loop';
 import { getProvider } from './providers';
 import { tools } from './tools';
@@ -13,14 +13,14 @@ async function runChat(): Promise<void> {
 
     const providerName:string = await rl.question(':> enter the provider name (openrouter, ollama): ');
     const modelName:string = await rl.question(':> enter the model name: ');
-    const maxTurns:number = Number(await rl.question(':> configure the number of turns: '));
-
+    const maxTurns = Number(await rl.question(':> configure the number of turns: ')) || 5;
     const provider = getProvider(providerName);
     
 
     while(true) {
 
-        let userMessage: string = await rl.question(':> ');
+        const userMessage = (await rl.question(':> ')).trim();
+        if (!userMessage) continue;
 
         userMessage.trim();
 

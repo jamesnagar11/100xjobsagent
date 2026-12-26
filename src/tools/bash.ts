@@ -1,5 +1,5 @@
 import { delimiter, join } from "node:path";
-import type { Tool } from "../types";
+import type { Tool } from "../types/llm";
 import { existsSync } from "node:fs";
 
 function findBash(): string {

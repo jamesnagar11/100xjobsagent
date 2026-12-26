@@ -1,6 +1,6 @@
 import ollama from 'ollama'
 import type { Message as OllamaMessage, Tool as OllamaTool } from  "ollama";
-import type { Provider, Message, ToolCallBlock, Usage, StopReason, ContentBlock } from "../types";
+import type { Provider, Message, ToolCallBlock, Usage, StopReason, ContentBlock } from "../types/llm";
 
 function toOllama(messages: Message[], system?: string): OllamaMessage[] {
     const result: OllamaMessage[] = system ? [{ role: "system", content: system }] : [];
