@@ -1,4 +1,4 @@
-import type { Tool } from "../types";
+import type { Tool } from "../types/llm";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 

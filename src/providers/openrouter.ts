@@ -1,6 +1,211 @@
-import type { ContentBlock, Message, Provider, StopReason, Usage } from "../types";
+import type { ContentBlock, Message, Provider, StopReason, Usage } from "../types/llm";
 import { OpenRouter } from "@openrouter/sdk";
+import { OpenRouterError } from "@openrouter/sdk/models/errors";
 import type { ChatRequest } from "@openrouter/sdk/models";
+import type { KeyManager } from "../keyswitch/manager";
+import type { Key } from "../types/keys";
+
+const ONE_MINUTE_MS = 60_000;
+const MAX_RETRY_AFTER_MS = 5 * 60_000;
+
+type OpenRouterFailureReason =
+    | "DAILY_FREE_QUOTA_EXHAUSTED"
+    | "MINUTE_RATE_LIMITED"
+    | "UPSTREAM_PROVIDER_RATE_LIMITED"
+    | "INSUFFICIENT_CREDITS"
+    | "AUTH_ERROR"
+    | "UNKNOWN_ERROR";
+
+interface OpenRouterErrorEnvelope {
+    code?: number;
+    message?: string;
+    metadata?: {
+        headers?: Record<string, string | undefined>;
+        limit_source?: string | null;
+        provider_name?: string | null;
+    } | null;
+}
+
+interface DiagnosedOpenRouterError {
+    reason: OpenRouterFailureReason;
+    resetAtMs?: number;
+    provider?: string;
+    rawMessage: string;
+}
+
+function getHeader(
+    headers: Headers | Record<string, string | undefined> | undefined,
+    name: string
+): string | undefined {
+    if (!headers) return undefined;
+    if (headers instanceof Headers) {
+        return headers.get(name) ?? undefined;
+    }
+    const lower = name.toLowerCase();
+    for (const [k, v] of Object.entries(headers)) {
+        if (k.toLowerCase() === lower && v !== undefined) return v;
+    }
+    return undefined;
+}
+
+function parseEnvelope(error: unknown): {
+    code?: number;
+    message: string;
+    metadata: NonNullable<OpenRouterErrorEnvelope["metadata"]>;
+    httpHeaders?: Headers;
+} {
+    const httpHeaders = error instanceof OpenRouterError ? error.headers : undefined;
+    let bodyObj: OpenRouterErrorEnvelope | undefined;
+
+    if (typeof error === "object" && error !== null) {
+        if ("error" in error && typeof error.error === "object" && error.error !== null) {
+            bodyObj = error.error as OpenRouterErrorEnvelope;
+        } else if (error instanceof OpenRouterError && error.body) {
+            try {
+                const parsed = JSON.parse(error.body) as { error?: OpenRouterErrorEnvelope };
+                if (parsed?.error && typeof parsed.error === "object") {
+                    bodyObj = parsed.error;
+                }
+            } catch {
+                // Non-JSON body; fall back to statusCode and message
+            }
+        }
+    }
+
+    const fallbackCode =
+        error instanceof OpenRouterError
+            ? error.statusCode
+            : typeof error === "object" && error !== null
+              ? "statusCode" in error && typeof error.statusCode === "number"
+                  ? error.statusCode
+                  : "status" in error && typeof error.status === "number"
+                    ? error.status
+                    : undefined
+              : undefined;
+
+    const code = typeof bodyObj?.code === "number" ? bodyObj.code : fallbackCode;
+    const message =
+        bodyObj?.message ??
+        (error instanceof Error ? error.message : String(error));
+    const metadata = bodyObj?.metadata ?? {};
+
+    return { code, message, metadata, httpHeaders };
+}
+
+function parseResetAtMs(
+    metadataHeaders: Record<string, string | undefined> | undefined,
+    httpHeaders: Headers | undefined
+): number | undefined {
+    const rawReset =
+        getHeader(metadataHeaders, "x-ratelimit-reset") ??
+        getHeader(httpHeaders, "x-ratelimit-reset");
+    if (rawReset) {
+        const parsed = Number(rawReset);
+        if (Number.isFinite(parsed) && parsed > Date.now()) {
+            return parsed;
+        }
+    }
+
+    const rawRetryAfter = getHeader(httpHeaders, "retry-after");
+    if (rawRetryAfter) {
+        const seconds = Number(rawRetryAfter);
+        if (Number.isFinite(seconds) && seconds > 0) {
+            return Date.now() + Math.min(seconds * 1000, MAX_RETRY_AFTER_MS);
+        }
+        const dateMs = Date.parse(rawRetryAfter);
+        if (Number.isFinite(dateMs) && dateMs > Date.now()) {
+            return Math.min(dateMs, Date.now() + MAX_RETRY_AFTER_MS);
+        }
+    }
+
+    return undefined;
+}
+
+function diagnoseOpenRouterError(error: unknown): DiagnosedOpenRouterError {
+    const { code, message, metadata, httpHeaders } = parseEnvelope(error);
+    const text = message.toLowerCase();
+    const limitSource = metadata.limit_source?.toLowerCase();
+    const provider = metadata.provider_name ?? undefined;
+    const resetAtMs = parseResetAtMs(metadata.headers, httpHeaders);
+
+    if (code === 402) {
+        return { reason: "INSUFFICIENT_CREDITS", resetAtMs, provider, rawMessage: message };
+    }
+
+    if (code === 429) {
+        if (
+            limitSource === "openrouter_free_tier_per_day" ||
+            text.includes("free-models-per-day") ||
+            text.includes("per-day") ||
+            text.includes("per day") ||
+            text.includes("daily")
+        ) {
+            return { reason: "DAILY_FREE_QUOTA_EXHAUSTED", resetAtMs, provider, rawMessage: message };
+        }
+
+        if (provider || text.includes("provider returned error")) {
+            return { reason: "UPSTREAM_PROVIDER_RATE_LIMITED", resetAtMs, provider, rawMessage: message };
+        }
+
+        return { reason: "MINUTE_RATE_LIMITED", resetAtMs, provider, rawMessage: message };
+    }
+
+    if (
+        code === 401 ||
+        (code === 403 &&
+            (text.includes("limit") ||
+                text.includes("credit") ||
+                text.includes("quota") ||
+                text.includes("disabled") ||
+                text.includes("expired") ||
+                text.includes("invalid")))
+    ) {
+        return { reason: "AUTH_ERROR", resetAtMs, provider, rawMessage: message };
+    }
+
+    if (
+        text.includes("insufficient credits") ||
+        text.includes("credit limit") ||
+        text.includes("key limit exceeded")
+    ) {
+        return { reason: "INSUFFICIENT_CREDITS", resetAtMs, provider, rawMessage: message };
+    }
+
+    return { reason: "UNKNOWN_ERROR", resetAtMs, provider, rawMessage: message };
+}
+
+function handleKeyFailure(
+    manager: KeyManager,
+    key: Key,
+    diagnosed: DiagnosedOpenRouterError
+): boolean {
+    if (diagnosed.reason === "MINUTE_RATE_LIMITED") {
+        const rawCooldown = diagnosed.resetAtMs
+            ? diagnosed.resetAtMs - Date.now()
+            : ONE_MINUTE_MS;
+        const cooldownMs = Math.max(1_000, Math.min(rawCooldown, MAX_RETRY_AFTER_MS));
+        manager.markExhausted(key, cooldownMs);
+        console.warn(
+            `[openrouter] Key hit per-minute limit (429); cooling down for ${Math.round(cooldownMs / 1000)}s and rotating...`
+        );
+        return true;
+    }
+
+    if (
+        diagnosed.reason === "DAILY_FREE_QUOTA_EXHAUSTED" ||
+        diagnosed.reason === "INSUFFICIENT_CREDITS" ||
+        diagnosed.reason === "AUTH_ERROR"
+    ) {
+        manager.markDailyExhausted(key, diagnosed.resetAtMs);
+        console.warn(
+            `[openrouter] Key unavailable (${diagnosed.reason}); marking exhausted and rotating...`
+        );
+        return true;
+    }
+
+    // Do not rotate/poison the key for upstream provider overload or non-key errors
+    return false;
+}
 
 
 type OpenRouterMessageParam = NonNullable<ChatRequest['messages']>[number];
@@ -44,113 +249,171 @@ export function createOpenrouter(
     name: string,
     defaultModel: string,
     baseURL: string,
-    apiKey: string,
+    apiKeyOrManager: string | KeyManager,
 ): Provider {
-    const client = new OpenRouter({
-        apiKey: apiKey
-    });
+    const keyManager = typeof apiKeyOrManager === "string" ? null : apiKeyOrManager;
+    const clients = new Map<string, OpenRouter>();
+
+    const getClient = (apiKey: string): OpenRouter => {
+        let client = clients.get(apiKey);
+        if (!client) {
+            client = new OpenRouter({ apiKey });
+            clients.set(apiKey, client);
+        }
+        return client;
+    };
 
     return {
         name: name,
         defaultModel: defaultModel,
         stream: async function* ({ messages, model, system, tools = [] }) {
             const chats = toOpenRouter(messages);
-            
-            const stream = await client.chat.send({
-                chatRequest: {
-                    model: model,
-                    messages: system ? [{ role: "system", content: system }, ...chats] : chats,
-                    stream: true,
-                    tools: tools.length > 0 ? (
-                        tools.map((tool) => ({
-                            type: "function" as const,
-                            function: {
-                                name: tool.name,
-                                description: tool.description,
-                                parameters: tool.parameters,
-                            },
-                        }))
-                    ): undefined
+            const requestPayload: ChatRequest = {
+                model: model,
+                messages: system ? [{ role: "system", content: system }, ...chats] : chats,
+                stream: true,
+                tools: tools.length > 0 ? (
+                    tools.map((tool) => ({
+                        type: "function" as const,
+                        function: {
+                            name: tool.name,
+                            description: tool.description,
+                            parameters: tool.parameters,
+                        },
+                    }))
+                ) : undefined
+            };
+
+            const triedKeys = new Set<string>();
+            let lastError: unknown;
+
+            while (true) {
+                const activeKey = keyManager ? await keyManager.getRollingKey() : null;
+                const apiKey = activeKey ? activeKey.apikey : (apiKeyOrManager as string);
+
+                if (triedKeys.has(apiKey)) {
+                    throw lastError ?? new Error("All available OpenRouter API keys failed.");
                 }
-            });
+                triedKeys.add(apiKey);
 
-            let text = "";
-            let usage: Usage = {input: 0, output: 0};
-            let stopReason: StopReason = "stop";
+                const client = getClient(apiKey);
+                let yieldedOutput = false;
 
-            const calls: { id: string; name: string; args: string }[] = [];
+                try {
+                    const stream = await client.chat.send({
+                        chatRequest: requestPayload,
+                    });
 
-            if(!(stream instanceof ReadableStream)) {
+                    let text = "";
+                    let usage: Usage = { input: 0, output: 0 };
+                    let stopReason: StopReason = "stop";
 
-            }
-            else {
-                for await (const chunk of stream) {
-                    const choice = chunk?.choices?.[0];
-                    if(choice?.delta?.content) {
-                        const content = choice.delta.content;
-                        yield({ type: "text_delta", delta: content});
+                    const calls: { id: string; name: string; args: string }[] = [];
 
-                        text += content;
+                    if (!(stream instanceof ReadableStream)) {
+                        throw new Error("Expected streaming response from OpenRouter");
                     }
 
-                    for(const tc of choice?.delta?.toolCalls ?? []) {
-                        const index = tc.index;
+                    for await (const chunk of stream) {
+                        if (
+                            typeof chunk === "object" &&
+                            chunk !== null &&
+                            "error" in chunk &&
+                            chunk.error
+                        ) {
+                            throw chunk;
+                        }
 
-                        if(!calls[index]) {
-                            calls[index] = {
-                                id: tc.id ?? "",
-                                name: tc?.function?.name ?? "",
-                                args: "",
+                        const choice = chunk?.choices?.[0];
+                        if (choice?.delta?.content) {
+                            const content = choice.delta.content;
+                            yieldedOutput = true;
+                            yield ({ type: "text_delta", delta: content });
+
+                            text += content;
+                        }
+
+                        for (const tc of choice?.delta?.toolCalls ?? []) {
+                            const index = tc.index;
+
+                            if (!calls[index]) {
+                                calls[index] = {
+                                    id: tc.id ?? "",
+                                    name: tc?.function?.name ?? "",
+                                    args: "",
+                                };
+                            }
+
+                            if (tc?.id) {
+                                calls[index].id = tc.id;
+                            }
+
+                            if (tc?.function?.name) {
+                                calls[index].name = tc.function.name;
+                            }
+
+                            if (tc?.function?.arguments) {
+                                calls[index].args += tc.function.arguments;
+                            }
+                        }
+
+                        if (choice?.finishReason) {
+                            if (choice.finishReason === "stop") {
+                                stopReason = "stop";
+                            }
+                            if (choice.finishReason === "length") {
+                                stopReason = "length";
+                            }
+                            if (choice.finishReason === "tool_calls") {
+                                stopReason = "toolUse";
+                            }
+                        }
+
+                        if (chunk?.usage) {
+                            usage = {
+                                input: chunk.usage.promptTokens ?? 0,
+                                output: chunk.usage.completionTokens ?? 0,
                             };
                         }
+                    }
 
-                        if(tc?.id) {
-                            calls[index].id = tc.id;
-                        }
+                    if (keyManager && activeKey) {
+                        keyManager.consumeKey(activeKey);
+                    }
 
-                        if(tc?.function?.name) {
-                            calls[index].name = tc.function.name;
-                        }
+                    const content: ContentBlock[] = text ? [{ type: "text", text: text }] : [];
 
-                        if(tc?.function?.arguments) {
-                            calls[index].args += tc.function.arguments;
+                    for (const c of calls) {
+                        if (c) {
+                            content.push({ type: "toolCall", id: c.id, name: c.name, args: c.args ? JSON.parse(c.args) : {} });
                         }
                     }
 
-                    if(choice?.finishReason) {
-                        if(choice.finishReason === "stop") {
-                            stopReason = "stop";
-                        }
-                        if(choice.finishReason === "length") {
-                            stopReason = "length";
-                        }
-                        if(choice.finishReason === "tool_calls") {
-                            stopReason = "toolUse";
+                    if (content.some(b => b.type === "toolCall")) stopReason = "toolUse";
+
+                    yield ({
+                        type: "done",
+                        message: { role: "assistant", content, usage, stopReason }
+                    });
+                    return;
+                } catch (error) {
+                    const diagnosed = diagnoseOpenRouterError(error);
+
+                    if (
+                        keyManager &&
+                        activeKey &&
+                        handleKeyFailure(keyManager, activeKey, diagnosed)
+                    ) {
+                        lastError = error;
+
+                        // Do not replay a stream that already emitted partial text
+                        if (!yieldedOutput) {
+                            continue;
                         }
                     }
 
-                    if(chunk?.usage) {
-                        usage = {
-                            input: chunk.usage.promptTokens ?? 0,
-                            output: chunk.usage.completionTokens ?? 0,
-                        };
-                    }
+                    throw error;
                 }
-
-                const content: ContentBlock[] = text ? [{type: "text", text: text}] : [];
-
-                for(const c of calls) {
-                    if(c) {
-                        content.push({type: "toolCall", id: c.id, name: c.name, args: c.args ? JSON.parse(c.args) : {}});
-                    }
-                }
-
-                if(content.some(b => b.type === "toolCall")) stopReason = "toolUse";
-                
-                yield({
-                    type: "done",
-                    message: {role: "assistant", content, usage, stopReason}
-                });
             }
         }
     }

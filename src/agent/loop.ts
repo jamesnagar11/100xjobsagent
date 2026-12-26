@@ -1,4 +1,4 @@
-import type { AssistantMessage, Message, Provider, Tool, ToolCallBlock } from "../types"
+import type { AssistantMessage, Message, Provider, Tool, ToolCallBlock } from "../types/llm"
 
 export type AgentEvent = 
     | { type: "text", delta: string }
